@@ -6,6 +6,18 @@ An AI-driven, deterministic payment recovery orchestration engine that replaces 
 
 ---
 
+## 🌐 Live Demonstration
+
+🚀 **Deployed Web Console:** [https://ai-revenue-recovery-exme64hrcucrqtgxdxhnv4.streamlit.app/](https://ai-revenue-recovery-exme64hrcucrqtgxdxhnv4.streamlit.app/)
+
+### Instructions:
+1. Open the **Live Web Console** link above to access the operator dashboard.
+2. Navigate to **Batch Dataset Runner** to trigger 1-click evaluation over the 26 synthetic transaction events.
+3. Use the **Single Event Simulator** to test custom failures and observe real-time multi-agent reasoning traces.
+4. Inspect the **Executive Dashboard** and **Bank Telemetry Health** tabs to analyze recovery lift and bank node statuses.
+
+---
+
 ## 🏗️ Architecture
 
 ```mermaid
