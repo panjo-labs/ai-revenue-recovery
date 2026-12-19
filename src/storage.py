@@ -7,11 +7,16 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 DEFAULT_DB_PATH = Path("data/state.db")
+
+# A PENDING lock older than this is treated as abandoned (the process crashed
+# mid-payment) and stops blocking. 15 minutes is far longer than one decision
+# takes, so a live attempt is never expired by mistake.
+DEFAULT_LOCK_TTL_SECONDS = 15 * 60
 
 
 class StateStore:
@@ -19,8 +24,9 @@ class StateStore:
     Thread-safe SQLite WAL state store with strict primary-key idempotency locking.
     """
 
-    def __init__(self, db_path: Path = DEFAULT_DB_PATH):
+    def __init__(self, db_path: Path = DEFAULT_DB_PATH, lock_ttl_seconds: int = DEFAULT_LOCK_TTL_SECONDS):
         self.db_path = Path(db_path)
+        self.lock_ttl_seconds = lock_ttl_seconds
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._init_db()
@@ -73,12 +79,14 @@ class StateStore:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(idempotency_locks);")}
             if "retry_count" not in cols:
                 conn.execute("ALTER TABLE idempotency_locks ADD COLUMN retry_count INTEGER;")
-            # One lock per (payment, attempt number): a redelivered failure for the same
-            # attempt collides here even if it carries a new event_id. Old rows have
-            # NULL retry_count, which SQLite treats as distinct, so they never collide.
+            # One live lock per (payment, attempt number): a redelivered failure for the
+            # same attempt collides here even if it carries a new event_id. EXPIRED locks
+            # (abandoned after a crash) are excluded so the attempt can be retried.
+            # Old rows have NULL retry_count, which SQLite treats as distinct.
+            conn.execute("DROP INDEX IF EXISTS uq_idem_tx_attempt;")  # pre-timeout version
             conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_idem_tx_attempt "
-                "ON idempotency_locks(transaction_id, retry_count);"
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_idem_tx_attempt_live "
+                "ON idempotency_locks(transaction_id, retry_count) WHERE status != 'EXPIRED';"
             )
 
             # 2. Execution & Audit Trail Log Table
@@ -120,18 +128,31 @@ class StateStore:
           - "ATTEMPT_IN_FLIGHT":   an earlier attempt for this payment is still PENDING.
 
         A genuinely new attempt (higher retry_count after an unsuccessful one) is allowed.
+        A PENDING lock older than lock_ttl_seconds is marked EXPIRED first, so a crash
+        mid-payment never blocks that payment forever.
         Pass retry_count=None to lock on event_id only (legacy behaviour).
         """
-        now = datetime.now(timezone.utc).isoformat()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        cutoff = (now_dt - timedelta(seconds=self.lock_ttl_seconds)).isoformat()
         conn = self._get_connection()
         try:
             # BEGIN IMMEDIATE takes the write lock up front, so the check and the
             # insert below cannot interleave with another writer.
             conn.execute("BEGIN IMMEDIATE;")
+            # 0. Expire abandoned locks for this payment (ISO-8601 UTC strings sort by time).
+            conn.execute(
+                """
+                UPDATE idempotency_locks SET status = 'EXPIRED', updated_at = ?
+                WHERE (transaction_id = ? OR event_id = ?) AND status = 'PENDING' AND locked_at < ?;
+                """,
+                (now, transaction_id, event_id, cutoff),
+            )
             # Checks run in order, so the most specific reason is reported.
-            if conn.execute(
-                "SELECT 1 FROM idempotency_locks WHERE event_id = ?;", (event_id,)
-            ).fetchone():
+            existing = conn.execute(
+                "SELECT status FROM idempotency_locks WHERE event_id = ?;", (event_id,)
+            ).fetchone()
+            if existing is not None and existing["status"] != "EXPIRED":
                 conn.rollback()
                 return "DUPLICATE_EVENT_ID"
             if retry_count is not None:
@@ -148,14 +169,25 @@ class StateStore:
                 if row is not None:
                     conn.rollback()
                     return "ALREADY_RECOVERED" if row["status"] == "COMPLETED" else "ATTEMPT_IN_FLIGHT"
-            conn.execute(
-                """
-                INSERT INTO idempotency_locks
-                    (event_id, transaction_id, retry_count, status, locked_at, updated_at)
-                VALUES (?, ?, ?, 'PENDING', ?, ?);
-                """,
-                (event_id, transaction_id, retry_count, now, now),
-            )
+            if existing is not None:
+                # Same event, but its earlier attempt was abandoned: take the lock again.
+                conn.execute(
+                    """
+                    UPDATE idempotency_locks
+                    SET status = 'PENDING', transaction_id = ?, retry_count = ?, locked_at = ?, updated_at = ?
+                    WHERE event_id = ?;
+                    """,
+                    (transaction_id, retry_count, now, now, event_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO idempotency_locks
+                        (event_id, transaction_id, retry_count, status, locked_at, updated_at)
+                    VALUES (?, ?, ?, 'PENDING', ?, ?);
+                    """,
+                    (event_id, transaction_id, retry_count, now, now),
+                )
             conn.commit()
             return None
         except sqlite3.IntegrityError:

@@ -6,11 +6,12 @@ import contextlib
 import io
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from evaluate import run_evaluation
 from src.agent import RecoveryDiagnosticAgent
-from src.outcome_model import SUCCESS_PROB, success_probability
+from src.outcome_model import DECLINE_RULES, SUCCESS_PROB, success_probability
 from src.policy import PolicyGuardrailEngine
 from src.schema import ActionType, CustomerTier, FailedTransaction
 from src.storage import StateStore
@@ -24,7 +25,7 @@ class TestRevenueRecoveryEngine(unittest.TestCase):
         db_path = Path(self.temp_dir.name) / "test_recovery_state.db"
         self.state_store = StateStore(db_path=db_path)
         self.state_store.clear_database()
-        self.agent = RecoveryDiagnosticAgent()
+        self.agent = RecoveryDiagnosticAgent(use_llm=False)  # tests never call a paid API
         self.policy_engine = PolicyGuardrailEngine(state_store=self.state_store)
 
     def tearDown(self):
@@ -177,11 +178,60 @@ class TestRevenueRecoveryEngine(unittest.TestCase):
         self.assertEqual(res.recovery_successful, res2.recovery_successful)
 
 
+class TestLockTimeout(unittest.TestCase):
+    """A process that crashes mid-payment must not block that payment forever."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = StateStore(db_path=Path(self.tmp.name) / "ttl.db", lock_ttl_seconds=60)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _age_lock(self, event_id, seconds):
+        old = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE idempotency_locks SET locked_at = ? WHERE event_id = ?;", (old, event_id))
+
+    def _status(self, event_id):
+        return self.store.get_idempotency_record(event_id)["status"]
+
+    def test_fresh_pending_lock_still_blocks(self):
+        self.store.try_acquire_lock("evt_1", "pay_1", 0)  # left PENDING, as after a crash
+        self.assertEqual(self.store.try_acquire_lock("evt_1", "pay_1", 0), "DUPLICATE_EVENT_ID")
+        self.assertEqual(self.store.try_acquire_lock("evt_2", "pay_1", 1), "ATTEMPT_IN_FLIGHT")
+
+    def test_same_event_can_retry_after_lock_expires(self):
+        self.store.try_acquire_lock("evt_1", "pay_1", 0)
+        self._age_lock("evt_1", 120)
+        self.assertIsNone(self.store.try_acquire_lock("evt_1", "pay_1", 0))
+        self.assertEqual(self._status("evt_1"), "PENDING")
+
+    def test_redelivery_with_new_event_id_allowed_after_expiry(self):
+        self.store.try_acquire_lock("evt_1", "pay_1", 0)
+        self._age_lock("evt_1", 120)
+        self.assertIsNone(self.store.try_acquire_lock("evt_9", "pay_1", 0))
+        self.assertEqual(self._status("evt_1"), "EXPIRED")
+
+    def test_next_attempt_not_blocked_by_expired_lock(self):
+        self.store.try_acquire_lock("evt_1", "pay_1", 0)
+        self._age_lock("evt_1", 120)
+        self.assertIsNone(self.store.try_acquire_lock("evt_2", "pay_1", 1))
+
+    def test_finished_locks_never_expire(self):
+        self.store.try_acquire_lock("evt_1", "pay_1", 0)
+        self.store.update_idempotency_status("evt_1", "COMPLETED")
+        self._age_lock("evt_1", 10_000)
+        self.assertEqual(self.store.try_acquire_lock("evt_1", "pay_1", 0), "DUPLICATE_EVENT_ID")
+        self.assertEqual(self.store.try_acquire_lock("evt_2", "pay_1", 1), "ALREADY_RECOVERED")
+
+
 class TestDiagnosisAtDownBank(unittest.TestCase):
     """SBI is DOWN in the mock registry. Card/customer failures must not be blamed on the outage."""
 
     def setUp(self):
-        self.agent = RecoveryDiagnosticAgent(api_key="")  # force the rule-based path
+        self.agent = RecoveryDiagnosticAgent(use_llm=False)  # force the rule-based path
 
     def _diagnose(self, code, msg="test error"):
         return self.agent.diagnose(FailedTransaction(
@@ -203,6 +253,10 @@ class TestDiagnosisAtDownBank(unittest.TestCase):
             p = self._diagnose(code)
             self.assertIn(p.recommended_action, (ActionType.RETRY_6H, ActionType.RETRY_24H), code)
             self.assertIn("outage", p.root_cause.lower(), code)
+
+    def test_wrong_cvv_asks_customer_to_re_enter_details(self):
+        # Found by the 500-payment dataset: CVV failures used to fall through to "do nothing".
+        self.assertEqual(self._diagnose("INVALID_CVV").recommended_action, ActionType.UPDATE_CARD_LINK)
 
     def test_otp_message_is_not_blamed_on_outage(self):
         p = self._diagnose("UNKNOWN_ERROR", "OTP not entered in time")
@@ -239,6 +293,16 @@ class TestOutcomeModel(unittest.TestCase):
         for code, row in SUCCESS_PROB.items():
             for act, p in row.items():
                 self.assertLess(p, 1.0, f"{code}/{act} is a guaranteed win")
+
+    def test_table_respects_network_decline_rules(self):
+        # Where the networks say resending the same card details cannot work,
+        # the table must give every retry a 0% chance.
+        retries = (ActionType.RETRY_IMMEDIATE, ActionType.RETRY_6H, ActionType.RETRY_24H)
+        for code, rule in DECLINE_RULES.items():
+            if not rule["retry_can_work"]:
+                for act in retries:
+                    self.assertEqual(SUCCESS_PROB[code][act], 0.0, f"{code}/{act}")
+        self.assertEqual(set(DECLINE_RULES), set(SUCCESS_PROB))
 
     def test_bank_down_hurts_immediate_retry(self):
         healthy = success_probability(ActionType.RETRY_IMMEDIATE, "BANK_DOWNTIME", "HEALTHY", 0)

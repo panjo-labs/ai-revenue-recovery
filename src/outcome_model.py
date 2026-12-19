@@ -19,6 +19,22 @@ usually resets within 24h"). Treat any result computed from them as
 benchmark with randomly shifted probabilities to show how sensitive the
 conclusion is to these guesses. Replace this table with measured rates as soon
 as real data is available.
+
+WHAT IS GROUNDED IN PUBLISHED RULES (see DECLINE_RULES below)
+--------------------------------------------------------------
+The exact percentages are guesses, but WHICH actions can work at all follows
+the card networks' published decline categories:
+  - Visa category 3 ("data quality", e.g. wrong CVV or expiry date): resending
+    the same card details cannot succeed, so every retry probability is 0.
+  - Visa category 2 ("cannot approve at this time", e.g. insufficient funds,
+    issuer unavailable): retries are allowed, within the network's reattempt
+    limits (Visa: 15 reattempts in 30 days). This engine stops at 3.
+  - Visa category 4 (generic, e.g. "do not honor"): retries allowed but limited.
+Sources (verify against the current rules before relying on them):
+  - Visa, "Updates to rules for declined transaction resubmission and use of
+    authorization response codes": https://usa.visa.com/content/dam/VCOM/global/support-legal/documents/updates-to-rules-for-declined-transaction-resubmission-and-use-of-authorization-response-codes.pdf
+  - Mastercard Merchant Advice Codes (02 = retry later, 03 = do not retry), as
+    documented by processors, e.g. https://developer.paypal.com/braintree/docs/reference/general/merchant-responses/merchant-advice-codes/
 """
 
 import random
@@ -60,8 +76,9 @@ SUCCESS_PROB: Dict[str, Dict[ActionType, float]] = {
         A.RETRY_IMMEDIATE: 0.05, A.RETRY_6H: 0.15, A.RETRY_24H: 0.40,
         A.SEND_WHATSAPP_NUDGE: 0.40, A.UPDATE_CARD_LINK: 0.20, A.ESCALATE_MANUAL: 0.30,
     },
+    # Visa category 3 (data quality): resending the same wrong CVV cannot succeed.
     "INVALID_CVV": {
-        A.RETRY_IMMEDIATE: 0.02, A.RETRY_6H: 0.02, A.RETRY_24H: 0.02,
+        A.RETRY_IMMEDIATE: 0.00, A.RETRY_6H: 0.00, A.RETRY_24H: 0.00,
         A.SEND_WHATSAPP_NUDGE: 0.40, A.UPDATE_CARD_LINK: 0.45, A.ESCALATE_MANUAL: 0.30,
     },
     # Generic issuer decline: hard to recover by any route.
@@ -69,6 +86,21 @@ SUCCESS_PROB: Dict[str, Dict[ActionType, float]] = {
         A.RETRY_IMMEDIATE: 0.10, A.RETRY_6H: 0.15, A.RETRY_24H: 0.20,
         A.SEND_WHATSAPP_NUDGE: 0.30, A.UPDATE_CARD_LINK: 0.25, A.ESCALATE_MANUAL: 0.30,
     },
+}
+
+# How the card networks classify each failure (ISO 8583 response code where one
+# applies). "retry_can_work" = whether resending the same card details can ever
+# succeed. Not network declines: NETWORK_TIMEOUT (no issuer answer was received)
+# and AUTHENTICATION_FAILED (3-D Secure, before authorisation).
+DECLINE_RULES: Dict[str, Dict[str, object]] = {
+    "BANK_DOWNTIME":         {"iso_code": "91", "visa_category": 2, "retry_can_work": True},
+    "INSUFFICIENT_FUNDS":    {"iso_code": "51", "visa_category": 2, "retry_can_work": True},
+    "CARD_LIMIT_EXCEEDED":   {"iso_code": "61", "visa_category": 2, "retry_can_work": True},
+    "EXPIRED_CARD":          {"iso_code": "54", "visa_category": 3, "retry_can_work": False},
+    "INVALID_CVV":           {"iso_code": "N7", "visa_category": 3, "retry_can_work": False},
+    "DO_NOT_HONOR":          {"iso_code": "05", "visa_category": 4, "retry_can_work": True},
+    "NETWORK_TIMEOUT":       {"iso_code": None, "visa_category": None, "retry_can_work": True},
+    "AUTHENTICATION_FAILED": {"iso_code": None, "visa_category": None, "retry_can_work": True},
 }
 
 # Used for any failure code not listed above.
@@ -96,6 +128,23 @@ ACTION_COST: Dict[ActionType, float] = {
 }
 
 
+def base_probability(
+    action: ActionType, failure_code: str,
+    table: Optional[Dict[str, Dict[ActionType, float]]] = None,
+) -> float:
+    """Table value for (failure, action), before bank-health and retry adjustments."""
+    if action == A.ABSTAIN:
+        return 0.0
+    table = table if table is not None else SUCCESS_PROB
+    row = table.get(failure_code.upper(), DEFAULT_PROB)
+    return row.get(action, DEFAULT_PROB.get(action, 0.0))
+
+
+def adjustment(action: ActionType, bank_status: str, retry_count: int) -> float:
+    """Multiplier from current bank health and earlier failed attempts (independent of the table)."""
+    return BANK_MODIFIER.get(action, {}).get(bank_status, 1.0) * PRIOR_ATTEMPT_DECAY ** max(retry_count, 0)
+
+
 def success_probability(
     action: ActionType,
     failure_code: str,
@@ -104,13 +153,7 @@ def success_probability(
     table: Optional[Dict[str, Dict[ActionType, float]]] = None,
 ) -> float:
     """Probability that `action` recovers a payment with this failure context."""
-    if action == A.ABSTAIN:
-        return 0.0
-    table = table if table is not None else SUCCESS_PROB
-    row = table.get(failure_code.upper(), DEFAULT_PROB)
-    p = row.get(action, DEFAULT_PROB.get(action, 0.0))
-    p *= BANK_MODIFIER.get(action, {}).get(bank_status, 1.0)
-    p *= PRIOR_ATTEMPT_DECAY ** max(retry_count, 0)
+    p = base_probability(action, failure_code, table) * adjustment(action, bank_status, retry_count)
     return max(0.0, min(1.0, p))
 
 

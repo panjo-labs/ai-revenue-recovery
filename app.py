@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from evaluate import compute_evaluation
+from evaluate import DATASET as CURATED_DATASET, LARGE_DATASET, compute_evaluation, describe_breakeven
 from src import charts, ui
 from src.agent import RecoveryDiagnosticAgent
 from src.charts import action_label, fail_label
@@ -75,6 +75,7 @@ LOCK_STATUS_MEANING = {
     "COMPLETED": "An action ran and the payment was recovered.",
     "REJECTED_MAX_ATTEMPTS": "Refused: too many earlier attempts.",
     "REJECTED_COST": "Refused: the action would cost more than the payment.",
+    "EXPIRED": "Abandoned for over 15 minutes (likely a crash), so it no longer blocks the payment.",
 }
 
 PRESETS = {
@@ -106,8 +107,15 @@ LLM_ON = agent.client is not None
 
 
 @st.cache_data(show_spinner="Running the evaluation…")
-def get_evaluation(seeds: int, perturb: float) -> dict:
-    return compute_evaluation(seeds=seeds, perturb=perturb)
+def get_evaluation(seeds: int, perturb: float, dataset: str) -> dict:
+    return compute_evaluation(seeds=seeds, perturb=perturb, dataset=Path(dataset))
+
+
+LLM_REPORT = Path("reports/llm_comparison.json")
+DATASETS = {
+    "Generated · 500 payments": LARGE_DATASET.as_posix(),
+    "Curated · 26 payments": CURATED_DATASET.as_posix(),
+}
 
 
 def load_execution_data() -> pd.DataFrame:
@@ -242,7 +250,7 @@ ui.hero(
     [
         ("Gemini decisions" if LLM_ON else "Rule-based decisions", "#0aac23" if LLM_ON else "#f2a600"),
         ("6 guardrails active", ui.ACCENT),
-        ("26 test payments", "#9aa3af"),
+        ("26 curated + 500 generated payments", "#9aa3af"),
         ("Outcomes simulated", "#9aa3af"),
     ],
 )
@@ -312,7 +320,7 @@ with tab_how:
                 "| Bank health | :orange-badge[Mock] fixed values, SBI is always down |\n"
                 "| Retries and WhatsApp messages | :orange-badge[Mock] nothing is sent |\n"
                 "| Whether recovery succeeds | :orange-badge[Assumed] from the table below |\n"
-                "| The 26 test payments | :orange-badge[Synthetic] hand-written |\n"
+                "| Test payments | :orange-badge[Synthetic] 26 hand-written + 500 generated (`data/DATASET.md`) |\n"
             )
         with st.expander("Glossary", icon=":material/dictionary:"):
             st.markdown(
@@ -345,12 +353,15 @@ with tab_how:
 with tab_eval:
     ui.section(
         "Does the engine beat simple strategies?",
-        "All 25 test payments are run through three strategies, and the outcome is simulated many times. "
+        "Every test payment is run through three strategies, and the outcome is simulated many times. "
         "Every strategy gets the <b>same luck</b> in each run, so differences come only from the decisions.",
     )
 
     with st.container(border=True):
-        c1, c2, c3 = st.columns([1, 1, 1.2], gap="large", vertical_alignment="center")
+        c0, c1, c2 = st.columns([1.1, 1, 1], gap="large", vertical_alignment="center")
+        ds_label = c0.selectbox("Dataset", list(DATASETS),
+                                help="Generated: 500 payments from a documented, seeded generator (data/DATASET.md). "
+                                     "Curated: 26 hand-written examples.")
         seeds = c1.select_slider("Simulated runs", options=[200, 500, 1000, 2000], value=1000)
         perturb = c2.select_slider(
             "Doubt in the assumptions", options=[0.0, 0.05, 0.10, 0.15, 0.20, 0.30], value=0.0,
@@ -358,17 +369,17 @@ with tab_eval:
             help="Each run shifts every success chance by up to this much. "
                  "If the conclusion survives, it doesn't hinge on exact guesses.",
         )
-        c3.caption("Same numbers as `python evaluate.py`. More runs give smoother results; "
+        st.caption("Same numbers as `python evaluate.py --dataset …`. More runs give smoother results; "
                    "more doubt tests how fragile the conclusion is.")
 
-    ev = get_evaluation(seeds, perturb)
+    ev = get_evaluation(seeds, perturb, DATASETS[ds_label])
     res, at_risk = ev["results"], ev["at_risk"]
     rate = {n: 100 * np.mean(res[n]["recovered"]) / at_risk for n in charts.STRATEGY_ORDER}
     win = {b: 100 * np.mean(np.array(ev["lifts"][b]) > 0) for b in ev["lifts"]}
     lo24, hi24 = np.percentile(ev["lifts"]["fixed_24h"], [2.5, 97.5])
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("At-risk revenue", f"₹{at_risk:,.0f}", f"{ev['n_unique']} payments", delta_color="off", delta_arrow="off", border=True)
+    m1.metric("At-risk revenue", f"₹{at_risk:,.0f}", f"{ev['n_unique']} payment attempts", delta_color="off", delta_arrow="off", border=True)
     m2.metric("AI engine", f"{rate['ai_engine']:.1f}%",
               f"{rate['ai_engine'] - rate['fixed_24h']:+.1f} pts vs 24h retry", border=True)
     m3.metric("Retry after 24h", f"{rate['fixed_24h']:.1f}%", "simple baseline", delta_color="off", delta_arrow="off", border=True)
@@ -401,20 +412,90 @@ with tab_eval:
                    charts.recovery_by_code(ev))
     with g2:
         biggest = max(ev["events"], key=lambda r: r["amount"])
+        share = 100 * biggest["amount"] / at_risk
         chart_card("Where the money is",
-                   f"One payment ({biggest['event_id']}) is {100 * biggest['amount'] / at_risk:.0f}% of all "
-                   "at-risk money, so results swing a lot on it.",
+                   f"The largest payment ({biggest['event_id']}) is {share:.1f}% of all at-risk money"
+                   + (", so results swing a lot on it." if share > 10 else "."),
                    charts.at_risk_by_code(ev))
 
     chart_card("What the engine chose for each failure type",
                "Number of payments. Read across a row to see the actions chosen.",
                charts.decision_matrix(ev["events"]))
 
+    # ---- Break-even
+    ui.section(
+        "How wrong can the assumptions be?",
+        "The success chances are guesses, so the honest question is how far off they can be before the "
+        "engine stops winning. These are exact expected values, not simulations.",
+    )
+    be1, be2 = st.columns([3, 2], gap="medium")
+    with be1:
+        chart_card("If contacting customers works less often than assumed",
+                   "Each line is a strategy's expected net revenue. Left = WhatsApp nudges and card links work "
+                   "less often than the table says. Where the blue line drops below another, that baseline wins.",
+                   charts.breakeven_curve(ev))
+    with be2:
+        for base, label in (("fixed_24h", "vs retry after 24h"), ("blind_retry", "vs blind retry")):
+            contact, retry = describe_breakeven(ev["breakeven"][base])
+            with st.container(border=True):
+                st.markdown(f"**{label}**")
+                st.markdown(f"- {contact.capitalize()}.\n- {retry.capitalize()}.")
+        st.caption("Customer contact = WhatsApp nudge, card-update link, escalation. Retries = now, 6h, 24h.")
+
+    # ---- Gemini vs rules
+    ui.section(
+        "Gemini vs rules",
+        "Both decision-makers on the same payments: how often Gemini gives a usable answer, how often it agrees "
+        "with the rules, how often the guardrails overrule it, and how fast it is.",
+    )
+    if LLM_REPORT.exists():
+        rep_llm = json.loads(LLM_REPORT.read_text(encoding="utf-8"))
+        st.caption(f"Model `{rep_llm['model']}` · {rep_llm['n']} payment attempts from `{rep_llm.get('dataset', '')}` · "
+                   f"generated {rep_llm.get('generated_at', '')}")
+        g = rep_llm["guardrails"]["gemini"]
+        overruled = g.get("swapped", 0) + g.get("blocked", 0)
+        q1, q2, q3, q4 = st.columns(4)
+        q1.metric("Valid answers", f"{rep_llm['valid_rate']}%", f"{rep_llm['valid']}/{rep_llm['n']}",
+                  delta_color="off", delta_arrow="off", border=True)
+        q2.metric("Agrees with rules", f"{rep_llm['agreement_rate']}%", "of valid answers",
+                  delta_color="off", delta_arrow="off", border=True)
+        q3.metric("Overruled by guardrails", overruled, f"of {rep_llm['valid']} valid answers",
+                  delta_color="off", delta_arrow="off", border=True)
+        q4.metric("Median latency", f"{rep_llm['latency_ms']['p50']:,.0f} ms", f"p95 {rep_llm['latency_ms']['p95']:,.0f} ms",
+                  delta_color="off", delta_arrow="off", border=True)
+        rr = rep_llm["recovery_rate"]
+        st.info(f"Recovery under the same assumption table: Gemini engine **{rr['llm_engine']}%**, rules engine "
+                f"**{rr['rules_engine']}%**, retry after 24h {rr['fixed_24h']}%, blind retry {rr['blind_retry']}%. "
+                f"Gemini beats the rules in **{rep_llm['gemini_better_in_pct_of_runs']}%** of runs.",
+                icon=":material/neurology:")
+        d1, d2 = st.columns(2, gap="medium")
+        with d1:
+            st.markdown("**Where they disagree**")
+            st.dataframe(pd.DataFrame([{"Rules chose": action_label(d["rules"]), "Gemini chose": action_label(d["gemini"]),
+                                        "Payments": d["count"]} for d in rep_llm["disagreements"]]),
+                         hide_index=True, width="stretch")
+        with d2:
+            st.markdown("**What the guardrails did**")
+            kinds = ["unchanged", "swapped", "blocked", "fallback_to_rules"]
+            st.dataframe(pd.DataFrame([{"Outcome": k.replace("_", " ").capitalize(),
+                                        "Rules": rep_llm["guardrails"]["rules"].get(k, 0),
+                                        "Gemini": rep_llm["guardrails"]["gemini"].get(k, 0)} for k in kinds]),
+                         hide_index=True, width="stretch")
+        with st.expander("Every payment: rules vs Gemini", icon=":material/table_rows:"):
+            st.dataframe(pd.DataFrame(rep_llm["rows"]), hide_index=True, width="stretch")
+    else:
+        with st.container(border=True):
+            st.markdown("**No Gemini comparison yet**")
+            st.caption("Run it once in your own terminal with your API key set (never commit the key). "
+                       "The report is saved to `reports/llm_comparison.json` and shown here.")
+            st.code('$env:GEMINI_API_KEY = "your-key"   # PowerShell; use export on macOS/Linux\n'
+                    "python compare_llm.py", language="powershell")
+
     ui.section("Safety checks", "Duplicate protection, tested by sending events through the real guardrails.")
     s1, s2, s3 = st.columns(3)
     checks = [
         (s1, ev["dup_executed"] == 0, "Repeated event blocked",
-         f"The dataset repeats one event: {ev['dup_blocked']} blocked, {ev['dup_executed']} executed."),
+         f"Repeated deliveries in the dataset: {ev['dup_blocked']} blocked, {ev['dup_executed']} executed."),
         (s2, ev["replay_executed"] == 0, "Full replay does nothing",
          f"All {ev['n_rows']} events sent again: {ev['replay_executed']} ran a second time."),
         (s3, ev["same_tx_blocked"], "Same payment, new event ID",

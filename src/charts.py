@@ -267,3 +267,28 @@ def bank_latency(registry: Dict[str, Dict]) -> go.Figure:
     ))
     fig.update_xaxes(title="Average latency (ms)", range=[0, max(r["avg_latency_ms"] for r in registry.values()) * 1.2])
     return _layout(fig, height=300)
+
+
+def breakeven_curve(ev: Dict) -> go.Figure:
+    """Expected net revenue as customer-contact actions work less often than assumed."""
+    b = ev["breakeven"]
+    x = [m * 100 for m in b["contact_grid"]]
+    fig = go.Figure()
+    for name in reversed(STRATEGY_ORDER):
+        y = b["contact_curves"][name]
+        fig.add_trace(go.Scatter(
+            x=x, y=y, mode="lines", name=STRATEGY_LABELS[name],
+            line=dict(color=STRATEGY_COLORS[name], width=2),
+            hovertemplate=STRATEGY_LABELS[name] + ": ₹%{y:,.0f} expected<br>contact works %{x:.0f}% as often as assumed<extra></extra>",
+        ))
+    m = b["fixed_24h"]["contact_min_share"]
+    if m:
+        fig.add_vline(x=m * 100, line_width=1, line_color=AXIS)
+        fig.add_annotation(x=m * 100, y=0.97, yref="paper", yanchor="top", xanchor="right", xshift=-6,
+                           showarrow=False, text=f"Break-even vs retry after 24h: {m:.0%}", font=dict(size=12))
+    fig.update_xaxes(title="How often customer contact works, vs assumed (100% = as assumed)",
+                     ticksuffix="%", range=[0, 100])
+    fig.update_yaxes(title="Expected net recovered (₹)", tickprefix="₹", tickformat=",.0f",
+                     showgrid=True, gridcolor=GRID)
+    fig.update_layout(legend=dict(traceorder="reversed"))
+    return _layout(fig, height=340)
