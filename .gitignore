@@ -1,0 +1,25 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# SQLite Databases & Local State
+*.db
+*.sqlite
+*.sqlite3
+data/*.db
+
+# Environment variables & API keys
+.env
+.env.*
+*.key
+*.pem
+
+# Streamlit local config
+.streamlit/
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -4,6 +4,7 @@ Strictly non-LLM Python layer enforcing safety invariants, idempotency locks,
 economic boundaries, and execution verification.
 """
 
+import random
 from datetime import datetime, timezone
 from typing import List, Tuple
 from src.schema import (
@@ -46,23 +47,38 @@ class PolicyGuardrailEngine:
         guardrail_flags: List[str] = []
 
         # 1. Invariant 1: Idempotency Lock Check (At-Most-Once Execution)
-        lock_acquired = self.state_store.acquire_idempotency_lock(
-            event_id=event.event_id, transaction_id=event.transaction_id
+        # Locks on both the event and the (payment, attempt number), so a redelivered
+        # failure with a new event_id is also caught.
+        block_reason = self.state_store.try_acquire_lock(
+            event_id=event.event_id,
+            transaction_id=event.transaction_id,
+            retry_count=event.retry_count,
         )
-        if not lock_acquired:
+        if block_reason is not None:
             guardrail_flags.append("IDEMPOTENCY_DUPLICATE_BLOCKED")
+            reasons = {
+                "DUPLICATE_EVENT_ID": "Event has already been processed or is pending execution.",
+                "DUPLICATE_ATTEMPT": "This payment attempt was already handled under a different event ID.",
+                "ALREADY_RECOVERED": "This payment has already been recovered.",
+                "ATTEMPT_IN_FLIGHT": "An earlier recovery attempt for this payment is still pending.",
+            }
             result = ExecutionResult(
                 event_id=event.event_id,
                 transaction_id=event.transaction_id,
                 approved=False,
                 executed_action=ActionType.ABSTAIN,
-                reason="Idempotency lock violation: Event has already been processed or is pending execution.",
+                reason=f"Idempotency lock violation: {reasons.get(block_reason, block_reason)}",
                 guardrail_flags=guardrail_flags,
                 recovery_successful=False,
                 recovered_amount=0.0,
                 execution_cost=0.0,
                 execution_timestamp=now_str,
-                audit_log={"violation": "DUPLICATE_EVENT_ID", "event_id": event.event_id},
+                audit_log={
+                    "violation": block_reason,
+                    "event_id": event.event_id,
+                    "transaction_id": event.transaction_id,
+                    "retry_count": event.retry_count,
+                },
             )
             return result
 
@@ -151,6 +167,9 @@ class PolicyGuardrailEngine:
             bank_health=bank_status,
             retry_count=event.retry_count,
             amount=event.amount,
+            # Seeded per transaction + action so the same decision always
+            # simulates the same outcome (reproducible demos and audit logs).
+            rng=random.Random(f"{event.transaction_id}:{final_action.value}"),
         )
 
         recovered_amount = event.amount if is_recovered else 0.0

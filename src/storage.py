@@ -69,6 +69,17 @@ class StateStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_idem_tx_id ON idempotency_locks(transaction_id);"
             )
+            # Migration for databases created before per-payment locking existed.
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(idempotency_locks);")}
+            if "retry_count" not in cols:
+                conn.execute("ALTER TABLE idempotency_locks ADD COLUMN retry_count INTEGER;")
+            # One lock per (payment, attempt number): a redelivered failure for the same
+            # attempt collides here even if it carries a new event_id. Old rows have
+            # NULL retry_count, which SQLite treats as distinct, so they never collide.
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_idem_tx_attempt "
+                "ON idempotency_locks(transaction_id, retry_count);"
+            )
 
             # 2. Execution & Audit Trail Log Table
             conn.execute(
@@ -95,26 +106,72 @@ class StateStore:
                 "CREATE INDEX IF NOT EXISTS idx_exec_tx_id ON execution_logs(transaction_id);"
             )
 
-    def acquire_idempotency_lock(self, event_id: str, transaction_id: str) -> bool:
+    def try_acquire_lock(
+        self, event_id: str, transaction_id: str, retry_count: Optional[int] = None
+    ) -> Optional[str]:
         """
-        Atomically acquires a processing lock for the event_id.
-        Returns True if lock was acquired (first attempt).
-        Returns False if event_id has already been processed or locked (duplicate violation).
+        Atomically tries to lock this event for processing.
+
+        Returns None if the lock was acquired, otherwise the reason it was refused:
+          - "DUPLICATE_EVENT_ID":  this event_id was already processed.
+          - "DUPLICATE_ATTEMPT":   same transaction_id and retry_count under another
+                                   event_id (a redelivery of the same failure).
+          - "ALREADY_RECOVERED":   an earlier attempt for this payment succeeded.
+          - "ATTEMPT_IN_FLIGHT":   an earlier attempt for this payment is still PENDING.
+
+        A genuinely new attempt (higher retry_count after an unsuccessful one) is allowed.
+        Pass retry_count=None to lock on event_id only (legacy behaviour).
         """
         now = datetime.now(timezone.utc).isoformat()
+        conn = self._get_connection()
         try:
-            with self.transaction() as conn:
-                conn.execute(
+            # BEGIN IMMEDIATE takes the write lock up front, so the check and the
+            # insert below cannot interleave with another writer.
+            conn.execute("BEGIN IMMEDIATE;")
+            # Checks run in order, so the most specific reason is reported.
+            if conn.execute(
+                "SELECT 1 FROM idempotency_locks WHERE event_id = ?;", (event_id,)
+            ).fetchone():
+                conn.rollback()
+                return "DUPLICATE_EVENT_ID"
+            if retry_count is not None:
+                row = conn.execute(
                     """
-                    INSERT INTO idempotency_locks (event_id, transaction_id, status, locked_at, updated_at)
-                    VALUES (?, ?, 'PENDING', ?, ?);
+                    SELECT status FROM idempotency_locks
+                    WHERE transaction_id = ? AND event_id != ?
+                      AND status IN ('COMPLETED', 'PENDING')
+                    ORDER BY status = 'COMPLETED' DESC
+                    LIMIT 1;
                     """,
-                    (event_id, transaction_id, now, now),
-                )
-            return True
+                    (transaction_id, event_id),
+                ).fetchone()
+                if row is not None:
+                    conn.rollback()
+                    return "ALREADY_RECOVERED" if row["status"] == "COMPLETED" else "ATTEMPT_IN_FLIGHT"
+            conn.execute(
+                """
+                INSERT INTO idempotency_locks
+                    (event_id, transaction_id, retry_count, status, locked_at, updated_at)
+                VALUES (?, ?, ?, 'PENDING', ?, ?);
+                """,
+                (event_id, transaction_id, retry_count, now, now),
+            )
+            conn.commit()
+            return None
         except sqlite3.IntegrityError:
-            # Duplicate primary key constraint violated
-            return False
+            conn.rollback()
+            # event_id was checked above, so only the (transaction_id, retry_count)
+            # unique index can fire here.
+            return "DUPLICATE_ATTEMPT"
+        except Exception:
+            conn.rollback()
+            raise
+
+    def acquire_idempotency_lock(
+        self, event_id: str, transaction_id: str, retry_count: Optional[int] = None
+    ) -> bool:
+        """True if the lock was acquired. See try_acquire_lock for the rules."""
+        return self.try_acquire_lock(event_id, transaction_id, retry_count) is None
 
     def update_idempotency_status(self, event_id: str, status: str):
         """Updates the status of an existing idempotency record (e.g., 'COMPLETED', 'REJECTED')."""
@@ -233,7 +290,8 @@ class StateStore:
         """Retrieves all entries in the idempotency lock table."""
         conn = self._get_connection()
         cursor = conn.execute(
-            "SELECT event_id, transaction_id, status, locked_at, updated_at FROM idempotency_locks ORDER BY locked_at DESC;"
+            "SELECT event_id, transaction_id, retry_count, status, locked_at, updated_at "
+            "FROM idempotency_locks ORDER BY locked_at DESC;"
         )
         rows = cursor.fetchall()
         return [dict(r) for r in rows]

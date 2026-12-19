@@ -4,7 +4,8 @@ Mock integration tools for bank health verification, retry scheduling, and custo
 
 from datetime import datetime, timezone
 import random
-from typing import Any, Dict
+from typing import Any, Dict, Optional
+from src.outcome_model import sample_recovery
 from src.schema import ActionType, BankStatus
 
 
@@ -104,56 +105,12 @@ def simulate_recovery_outcome(
     bank_health: str,
     retry_count: int,
     amount: float,
+    rng: Optional[random.Random] = None,
 ) -> bool:
     """
-    Deterministic simulation of whether a chosen recovery action succeeds.
-    Models real payment gateway recovery dynamics:
-    - Blind retries on Bank Downtime fail if the bank is still DOWN.
-    - Scheduled retries (6h/24h) succeed after bank recovers.
-    - WhatsApp nudge on Insufficient Funds prompts customer reload -> high success.
-    - Update card link on Expired Card resolves card validity -> high success.
-    - Immediate retries on Expired Card or Do Not Honor always fail.
+    Simulates whether a recovery action succeeds by sampling from the shared,
+    assumption-based outcome model in src/outcome_model.py (the same model the
+    evaluation harness scores every strategy against).
+    Pass a seeded `rng` for reproducible results.
     """
-    # Duplicate or max attempts violation
-    if retry_count > 3:
-        return False
-
-    if action == ActionType.ABSTAIN:
-        return False
-
-    if failure_code == "EXPIRED_CARD":
-        # Only customer update link can recover an expired card
-        if action == ActionType.UPDATE_CARD_LINK:
-            return True
-        return False
-
-    if failure_code == "BANK_DOWNTIME":
-        if action in [ActionType.RETRY_6H, ActionType.RETRY_24H]:
-            return True
-        if action == ActionType.RETRY_IMMEDIATE:
-            return bank_health == BankStatus.HEALTHY.value
-        return False
-
-    if failure_code == "INSUFFICIENT_FUNDS":
-        if action in [ActionType.SEND_WHATSAPP_NUDGE, ActionType.RETRY_24H]:
-            return True
-        if action == ActionType.RETRY_IMMEDIATE:
-            return False
-        return True
-
-    if failure_code in ["NETWORK_TIMEOUT", "AUTHENTICATION_FAILED"]:
-        if action in [ActionType.RETRY_6H, ActionType.SEND_WHATSAPP_NUDGE, ActionType.RETRY_IMMEDIATE]:
-            return True
-        return True
-
-    if failure_code == "CARD_LIMIT_EXCEEDED":
-        if action in [ActionType.SEND_WHATSAPP_NUDGE, ActionType.RETRY_24H]:
-            return True
-        return False
-
-    if failure_code == "DO_NOT_HONOR":
-        if action == ActionType.SEND_WHATSAPP_NUDGE:
-            return True
-        return False
-
-    return True
+    return sample_recovery(action, failure_code, bank_health, retry_count, rng or random.Random())

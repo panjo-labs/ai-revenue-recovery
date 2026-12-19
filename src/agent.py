@@ -9,6 +9,14 @@ from typing import Optional
 from src.schema import ActionType, BankStatus, DiagnosisProposal, FailedTransaction
 from src.tools import check_bank_health
 
+# Failures caused by the card or the customer, not the bank's systems. A bank
+# outage cannot explain these, so they keep their own diagnosis even when the
+# bank is down.
+CARD_OR_CUSTOMER_CODES = {
+    "INSUFFICIENT_FUNDS", "EXPIRED_CARD", "AUTHENTICATION_FAILED",
+    "CARD_LIMIT_EXCEEDED", "DO_NOT_HONOR", "INVALID_CVV",
+}
+
 # Check for Gemini API Key
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 
@@ -23,6 +31,8 @@ class RecoveryDiagnosticAgent:
         self.model_name = model_name
         self.api_key = api_key or GEMINI_API_KEY
         self.client = None
+        # Which path produced the most recent proposal: "llm" or "rules".
+        self.last_source: Optional[str] = None
 
         if self.api_key:
             try:
@@ -46,11 +56,13 @@ class RecoveryDiagnosticAgent:
             try:
                 proposal = self._call_gemini_agent(event, bank_health)
                 if proposal:
+                    self.last_source = "llm"
                     return proposal
             except Exception:
                 pass
 
         # Step 3: High-fidelity deterministic diagnosis fallback
+        self.last_source = "rules"
         return self._rule_based_diagnose(event, bank_health)
 
     def _call_gemini_agent(
@@ -104,7 +116,11 @@ Produce a structured diagnosis with root_cause, confidence_score (0.0-1.0), is_t
         bank_status = bank_health.get("status", BankStatus.HEALTHY.value)
         raw = event.raw_error_message.lower()
 
-        if code == "BANK_DOWNTIME" or bank_status == BankStatus.DOWN.value:
+        # A bank outage explains timeouts and unclassified errors, but not card- or
+        # customer-side failures: retrying an expired card later still fails, even
+        # once the bank is back. Those keep their own diagnosis below.
+        outage_explains_it = code not in CARD_OR_CUSTOMER_CODES and "otp" not in raw
+        if code == "BANK_DOWNTIME" or (bank_status == BankStatus.DOWN.value and outage_explains_it):
             recovery_mins = bank_health.get("estimated_recovery_minutes", 120)
             delay_h = 6 if recovery_mins <= 360 else 24
             return DiagnosisProposal(

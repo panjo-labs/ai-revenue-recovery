@@ -2,11 +2,15 @@
 Unit and Integration Tests for AI Revenue Recovery Engine using standard library unittest.
 """
 
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
 
+from evaluate import run_evaluation
 from src.agent import RecoveryDiagnosticAgent
+from src.outcome_model import SUCCESS_PROB, success_probability
 from src.policy import PolicyGuardrailEngine
 from src.schema import ActionType, CustomerTier, FailedTransaction
 from src.storage import StateStore
@@ -64,6 +68,68 @@ class TestRevenueRecoveryEngine(unittest.TestCase):
         self.assertEqual(res2.executed_action, ActionType.ABSTAIN)
         self.assertIn("IDEMPOTENCY_DUPLICATE_BLOCKED", res2.guardrail_flags)
 
+    def _event(self, event_id, retry_count=0, failure_code="NETWORK_TIMEOUT", tx="pay_same_tx"):
+        return FailedTransaction(
+            event_id=event_id,
+            transaction_id=tx,
+            customer_id="cust_tx",
+            amount=1000.0,
+            failure_code=failure_code,
+            raw_error_message="test",
+            issuer_bank="HDFC",
+            retry_count=retry_count,
+            timestamp="2026-09-02T10:00:00Z",
+        )
+
+    def _run(self, event):
+        return self.policy_engine.evaluate_and_execute(event, self.agent.diagnose(event))
+
+    def test_same_payment_new_event_id_is_blocked(self):
+        self._run(self._event("evt_a"))
+        res = self._run(self._event("evt_a_redelivered"))  # same tx, same attempt number
+        self.assertFalse(res.approved)
+        self.assertIn("IDEMPOTENCY_DUPLICATE_BLOCKED", res.guardrail_flags)
+        self.assertIn(res.audit_log["violation"], ("DUPLICATE_ATTEMPT", "ALREADY_RECOVERED"))
+
+    def test_next_attempt_allowed_after_failed_one(self):
+        store = self.state_store
+        self.assertTrue(store.acquire_idempotency_lock("evt_1", "pay_x", 0))
+        store.update_idempotency_status("evt_1", "EXECUTED")  # attempt ran, not recovered
+        self.assertIsNone(store.try_acquire_lock("evt_2", "pay_x", 1))
+
+    def test_blocked_after_payment_recovered(self):
+        store = self.state_store
+        store.try_acquire_lock("evt_1", "pay_y", 0)
+        store.update_idempotency_status("evt_1", "COMPLETED")
+        self.assertEqual(store.try_acquire_lock("evt_2", "pay_y", 1), "ALREADY_RECOVERED")
+
+    def test_blocked_while_attempt_in_flight(self):
+        store = self.state_store
+        store.try_acquire_lock("evt_1", "pay_z", 0)  # left PENDING
+        self.assertEqual(store.try_acquire_lock("evt_2", "pay_z", 1), "ATTEMPT_IN_FLIGHT")
+
+    def test_lock_reasons(self):
+        store = self.state_store
+        self.assertIsNone(store.try_acquire_lock("evt_1", "pay_w", 0))
+        store.update_idempotency_status("evt_1", "EXECUTED")
+        self.assertEqual(store.try_acquire_lock("evt_1", "pay_w", 0), "DUPLICATE_EVENT_ID")
+        self.assertEqual(store.try_acquire_lock("evt_9", "pay_w", 0), "DUPLICATE_ATTEMPT")
+
+    def test_old_database_is_migrated(self):
+        import sqlite3
+        old = Path(self.temp_dir.name) / "old.db"
+        c = sqlite3.connect(old)
+        c.execute("CREATE TABLE idempotency_locks (event_id TEXT PRIMARY KEY, transaction_id TEXT NOT NULL, "
+                  "status TEXT NOT NULL, locked_at TEXT NOT NULL, updated_at TEXT NOT NULL);")
+        c.execute("INSERT INTO idempotency_locks VALUES ('evt_old','pay_old','EXECUTED','t','t');")
+        c.commit(); c.close()
+        store = StateStore(db_path=old)
+        try:
+            self.assertIsNone(store.try_acquire_lock("evt_new", "pay_old", 1))
+            self.assertEqual(store.try_acquire_lock("evt_old", "pay_old", 5), "DUPLICATE_EVENT_ID")
+        finally:
+            store.close()  # before tearDown deletes the temp folder (Windows file locks)
+
     def test_max_attempts_guardrail(self):
         event = FailedTransaction(
             event_id="evt_test_max_retry",
@@ -104,7 +170,94 @@ class TestRevenueRecoveryEngine(unittest.TestCase):
         res = self.policy_engine.evaluate_and_execute(event, proposal)
         self.assertTrue(res.approved)
         self.assertEqual(res.executed_action, ActionType.UPDATE_CARD_LINK)
-        self.assertTrue(res.recovery_successful)
+        # Outcome is probabilistic but seeded per transaction, so it must be reproducible.
+        store2 = StateStore(db_path=Path(self.temp_dir.name) / "second.db")
+        res2 = PolicyGuardrailEngine(store2).evaluate_and_execute(event, proposal)
+        store2.close()
+        self.assertEqual(res.recovery_successful, res2.recovery_successful)
+
+
+class TestDiagnosisAtDownBank(unittest.TestCase):
+    """SBI is DOWN in the mock registry. Card/customer failures must not be blamed on the outage."""
+
+    def setUp(self):
+        self.agent = RecoveryDiagnosticAgent(api_key="")  # force the rule-based path
+
+    def _diagnose(self, code, msg="test error"):
+        return self.agent.diagnose(FailedTransaction(
+            event_id="evt_x", transaction_id="pay_x", customer_id="c", amount=1000.0,
+            failure_code=code, raw_error_message=msg, issuer_bank="SBI",
+            timestamp="2026-09-02T10:00:00Z",
+        ))
+
+    def test_expired_card_gets_card_link_not_retry(self):
+        # Regression: evt_1014 was proposed RETRY_6H and only the guardrail fixed it.
+        self.assertEqual(self._diagnose("EXPIRED_CARD").recommended_action, ActionType.UPDATE_CARD_LINK)
+
+    def test_customer_side_failures_keep_their_own_diagnosis(self):
+        for code in ("INSUFFICIENT_FUNDS", "CARD_LIMIT_EXCEEDED", "DO_NOT_HONOR", "AUTHENTICATION_FAILED"):
+            self.assertNotIn("outage", self._diagnose(code).root_cause.lower(), code)
+
+    def test_outage_still_explains_timeouts_and_unknown_errors(self):
+        for code in ("BANK_DOWNTIME", "NETWORK_TIMEOUT", "UNKNOWN_ERROR"):
+            p = self._diagnose(code)
+            self.assertIn(p.recommended_action, (ActionType.RETRY_6H, ActionType.RETRY_24H), code)
+            self.assertIn("outage", p.root_cause.lower(), code)
+
+    def test_otp_message_is_not_blamed_on_outage(self):
+        p = self._diagnose("UNKNOWN_ERROR", "OTP not entered in time")
+        self.assertEqual(p.recommended_action, ActionType.SEND_WHATSAPP_NUDGE)
+
+    def test_expired_card_at_down_bank_needs_no_guardrail_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(db_path=Path(tmp) / "s.db")
+            try:
+                event = FailedTransaction(
+                    event_id="evt_y", transaction_id="pay_y", customer_id="c", amount=1200.0,
+                    failure_code="EXPIRED_CARD", raw_error_message="expired", issuer_bank="SBI",
+                    timestamp="2026-09-02T10:00:00Z",
+                )
+                res = PolicyGuardrailEngine(store).evaluate_and_execute(event, self.agent.diagnose(event))
+            finally:
+                store.close()
+        self.assertEqual(res.executed_action, ActionType.UPDATE_CARD_LINK)
+        self.assertNotIn("EXPIRED_CARD_OVERRIDE", res.guardrail_flags)
+
+
+class TestOutcomeModel(unittest.TestCase):
+    """The outcome model must not hand out free wins to any strategy."""
+
+    def test_abstain_never_recovers(self):
+        for code in SUCCESS_PROB:
+            self.assertEqual(success_probability(ActionType.ABSTAIN, code, "HEALTHY", 0), 0.0)
+
+    def test_expired_card_cannot_be_retried(self):
+        for act in (ActionType.RETRY_IMMEDIATE, ActionType.RETRY_6H, ActionType.RETRY_24H):
+            self.assertEqual(success_probability(act, "EXPIRED_CARD", "HEALTHY", 0), 0.0)
+
+    def test_no_action_is_guaranteed(self):
+        for code, row in SUCCESS_PROB.items():
+            for act, p in row.items():
+                self.assertLess(p, 1.0, f"{code}/{act} is a guaranteed win")
+
+    def test_bank_down_hurts_immediate_retry(self):
+        healthy = success_probability(ActionType.RETRY_IMMEDIATE, "BANK_DOWNTIME", "HEALTHY", 0)
+        down = success_probability(ActionType.RETRY_IMMEDIATE, "BANK_DOWNTIME", "DOWN", 0)
+        self.assertLess(down, healthy)
+
+
+class TestEvaluationHarness(unittest.TestCase):
+
+    def test_duplicates_go_through_guardrails(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            summary = run_evaluation(seeds=20, verbose=False)
+        # The dataset contains one repeated event_id; it must reach the engine and be blocked.
+        self.assertEqual(summary["dup_blocked"], 1)
+        self.assertEqual(summary["dup_executed"], 0)
+        self.assertEqual(summary["replay_executed"], 0)
+        self.assertTrue(summary["same_tx_blocked"])
+        # Every strategy is scored on the same number of seeds.
+        self.assertEqual({len(r["net"]) for r in summary["results"].values()}, {20})
 
 
 if __name__ == "__main__":
