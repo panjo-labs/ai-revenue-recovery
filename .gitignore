@@ -15,8 +15,8 @@ data/*.db
 *.key
 *.pem
 
-# Streamlit local config
-.streamlit/
+# Streamlit secrets (config.toml with the theme IS committed)
+.streamlit/secrets.toml
 
 # IDE & OS files
 .vscode/

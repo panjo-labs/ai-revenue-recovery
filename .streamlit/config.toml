@@ -1,0 +1,45 @@
+# Visual theme for the web console. One accent (blue, matching the "AI engine"
+# colour in every chart), neutral greys, and Inter for all text.
+
+[client]
+toolbarMode = "minimal"
+
+[theme]
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+codeFont = "monospace"
+baseFontSize = 15
+headingFontSizes = ["1.9rem", "1.3rem", "1.05rem"]
+headingFontWeights = [700, 650, 600]
+baseRadius = "10px"
+buttonRadius = "8px"
+showWidgetBorder = true
+showSidebarBorder = true
+metricValueFontSize = "1.75rem"
+metricValueFontWeight = 650
+
+[theme.light]
+primaryColor = "#2370cd"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f4f6f9"
+textColor = "#18202b"
+borderColor = "#e3e7ee"
+linkColor = "#2370cd"
+dataframeHeaderBackgroundColor = "#f4f6f9"
+
+[theme.light.sidebar]
+backgroundColor = "#f8f9fb"
+secondaryBackgroundColor = "#eef1f5"
+
+[theme.dark]
+primaryColor = "#4d9cf0"
+backgroundColor = "#0f1217"
+secondaryBackgroundColor = "#181c23"
+textColor = "#e7eaee"
+borderColor = "#272c35"
+linkColor = "#6aabf1"
+dataframeHeaderBackgroundColor = "#181c23"
+
+[theme.dark.sidebar]
+backgroundColor = "#13161c"
+secondaryBackgroundColor = "#1c2129"

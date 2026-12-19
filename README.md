@@ -32,7 +32,7 @@ An AI suggests what to do; fixed safety rules check that suggestion before anyth
 | **Built for** | Track 03: AI Revenue Recovery, Razorpay AI Buildathon |
 | **Language** | Python 3.10+ |
 | **AI model** | Google Gemini 2.5 Flash (optional; a rule-based fallback runs without it) |
-| **Main libraries** | Pydantic (data checking), SQLite (storage and locks), Streamlit + Plotly (web console) |
+| **Main libraries** | Pydantic (data checking), SQLite (storage and locks), Streamlit + Plotly (web console), NumPy / pandas (evaluation) |
 | **Tests** | 20 unit tests (`tests/test_recovery.py`) |
 
 ---
@@ -197,6 +197,8 @@ ai-revenue-recovery/
 ├── evaluate.py                 # Evaluation: engine vs baselines, over many simulated runs
 ├── requirements.txt            # Python dependencies
 ├── README.md                   # This file
+├── .streamlit/
+│   └── config.toml             # Console theme: light & dark palettes, Inter font, one blue accent
 │
 ├── src/                        # The engine itself
 │   ├── schema.py               # Data shapes: failed payment, AI suggestion, final result
@@ -205,7 +207,8 @@ ai-revenue-recovery/
 │   ├── storage.py              # Step 6: SQLite locks (no double processing) and audit log
 │   ├── tools.py                # Steps 2 & 5: mock bank-health lookup, retry scheduler, WhatsApp sender
 │   ├── outcome_model.py        # Assumed success chances and costs, shared by every strategy
-│   └── charts.py               # Chart builders for the web console
+│   ├── charts.py               # Chart builders for the web console (readable labels, fixed colours)
+│   └── ui.py                   # Console building blocks: header, step cards, pipeline strip, checklist
 │
 ├── data/
 │   └── synthetic_events.jsonl  # 26 hand-written test payments (one repeated on purpose)
@@ -219,6 +222,8 @@ ai-revenue-recovery/
 **How the files connect:** `app.py` and `evaluate.py` both drive the same engine:
 `agent.py` → `policy.py` → `storage.py`, with `tools.py` for the mock outside world.
 The app calls `evaluate.compute_evaluation()`, so the console and the command line always show the same numbers.
+The console's look comes from three places: the theme in `.streamlit/config.toml`, custom blocks in `src/ui.py`,
+and chart styling in `src/charts.py`.
 
 ---
 
@@ -262,11 +267,14 @@ Never commit your key. `.env` files are already in `.gitignore`.
 
 ## 9. 🖥️ Using the web console
 
+The console works in light and dark mode. Every chart has a one-line "how to read this" note,
+and codes are shown as plain names ("Expired card", "WhatsApp nudge").
+
 | Tab | What you can do |
 |---|---|
 | 📖 **How it works** | Read the pipeline in plain language, with a flow diagram, every action and failure type, what's real vs simulated, and the assumption table |
 | 📈 **Evaluation** | See whether the engine beats simple strategies: result ranges, run-by-run wins and losses, results by failure type, where the money is, and the safety checks. Sliders change the number of runs and how much to doubt the assumptions |
-| ⚡ **Try one payment** | Pick a ready-made scenario (bank outage, expired card, retry limit, ₹1 cost check, low confidence…) and follow it step by step through all six checks. Replay buttons show the duplicate protection working |
+| ⚡ **Try a payment** | Pick a ready-made scenario (bank outage, expired card, retry limit, ₹1 cost check, low confidence…) and follow it step by step through all six checks. Replay buttons show the duplicate protection working |
 | 🚀 **Batch run** | Send all 26 test payments through the real pipeline and save the results |
 | 📊 **Live results** | See everything processed so far, and every time the guardrails overruled the AI |
 | 🏦 **Bank health** | See the (mock) status and latency of each bank and how it affects decisions |

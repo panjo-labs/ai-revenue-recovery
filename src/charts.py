@@ -28,18 +28,56 @@ HIGHLIGHT = "#257de0"
 POSITIVE = "#257de0"  # diverging: engine ahead
 NEGATIVE = "#ec4647"  # diverging: baseline ahead
 BLUE_RAMP = [[0.0, "#cce3fd"], [0.5, "#519ced"], [1.0, "#0e3d7e"]]
+GRID = "rgba(128,128,128,0.16)"
+AXIS = "rgba(128,128,128,0.35)"
+FONT = "Inter, -apple-system, Segoe UI, sans-serif"
+
+# Human-readable names, so charts never show raw codes like EXPIRED_CARD.
+FAILURE_LABELS = {
+    "BANK_DOWNTIME": "Bank down",
+    "NETWORK_TIMEOUT": "Network timeout",
+    "INSUFFICIENT_FUNDS": "Low balance",
+    "EXPIRED_CARD": "Expired card",
+    "AUTHENTICATION_FAILED": "OTP / 2FA failed",
+    "CARD_LIMIT_EXCEEDED": "Card limit hit",
+    "DO_NOT_HONOR": "Bank declined",
+    "INVALID_CVV": "Wrong CVV",
+}
+ACTION_LABELS = {
+    "RETRY_IMMEDIATE": "Retry now",
+    "RETRY_6H": "Retry in 6h",
+    "RETRY_24H": "Retry in 24h",
+    "SEND_WHATSAPP_NUDGE": "WhatsApp nudge",
+    "UPDATE_CARD_LINK": "Card update link",
+    "ESCALATE_MANUAL": "Escalate to human",
+    "ABSTAIN": "No action",
+}
+
+
+def fail_label(code: str) -> str:
+    return FAILURE_LABELS.get(code, code.replace("_", " ").capitalize())
+
+
+def action_label(code: str) -> str:
+    return ACTION_LABELS.get(code, code.replace("_", " ").capitalize())
 
 
 def _layout(fig: go.Figure, height: int = 340, **kw) -> go.Figure:
     fig.update_layout(
         height=height,
-        margin=dict(l=10, r=20, t=40, b=10),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-        hoverlabel=dict(namelength=-1),
+        margin=dict(l=12, r=24, t=36, b=4),
+        font=dict(family=FONT, size=12),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0,
+                    font=dict(size=12), title_text=""),
+        hoverlabel=dict(namelength=-1, font=dict(family=FONT, size=12)),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
         **kw,
     )
-    fig.update_xaxes(showgrid=True, gridwidth=1, zeroline=False)
-    fig.update_yaxes(showgrid=False, zeroline=False)
+    fig.update_xaxes(showgrid=True, gridwidth=1, gridcolor=GRID, zeroline=False,
+                     showline=False, ticks="", title_font=dict(size=12), title_standoff=10)
+    fig.update_yaxes(showgrid=False, zeroline=False, showline=False, ticks="",
+                     title_font=dict(size=12), ticksuffix="  ", automargin=True)
     return fig
 
 
@@ -70,7 +108,8 @@ def strategy_ranges(ev: Dict) -> go.Figure:
                            f"95% of runs between {_inr(lo)} and {_inr(hi)}<extra></extra>"),
         ))
     fig.update_xaxes(title="Net recovered revenue (₹), after action costs", tickprefix="₹", tickformat=",.0f")
-    return _layout(fig, height=260)
+    fig.update_yaxes(range=[-0.5, 2.75])  # headroom so the top dot's label isn't clipped
+    return _layout(fig, height=270)
 
 
 def lift_histograms(ev: Dict) -> go.Figure:
@@ -92,10 +131,11 @@ def lift_histograms(ev: Dict) -> go.Figure:
             hovertemplate="Engine ahead by ₹%{customdata[0]:,.0f} to ₹%{customdata[1]:,.0f}"
                           "<br>%{y} runs<extra></extra>",
         ), row=1, col=col)
-        fig.add_vline(x=0, line_width=1, line_color="#888888", row=1, col=col)
+        fig.add_vline(x=0, line_width=1, line_color=AXIS, row=1, col=col)
         fig.update_xaxes(title_text="Engine minus baseline (₹)", tickprefix="₹", tickformat=",.0f", row=1, col=col)
     fig.update_yaxes(title_text="Number of runs", row=1, col=1)
     fig.update_layout(bargap=0.08)
+    fig.update_annotations(font=dict(size=13, family=FONT))
     return _layout(fig, height=320)
 
 
@@ -109,7 +149,7 @@ def recovery_by_code(ev: Dict) -> go.Figure:
     for name in reversed(STRATEGY_ORDER):
         vals = [ev["by_code"][c][name] for c in codes]
         fig.add_trace(go.Bar(
-            y=codes, x=vals, orientation="h", name=STRATEGY_LABELS[name],
+            y=[fail_label(c) for c in codes], x=vals, orientation="h", name=STRATEGY_LABELS[name],
             marker_color=STRATEGY_COLORS[name],
             hovertemplate="%{y}<br>" + STRATEGY_LABELS[name] + ": %{x:.0f}% expected<extra></extra>",
         ))
@@ -128,7 +168,7 @@ def at_risk_by_code(ev: Dict) -> go.Figure:
         counts[r["failure_code"]] = counts.get(r["failure_code"], 0) + 1
     codes = sorted(totals, key=totals.get)
     fig = go.Figure(go.Bar(
-        y=codes, x=[totals[c] for c in codes], orientation="h", marker_color=NEUTRAL,
+        y=[fail_label(c) for c in codes], x=[totals[c] for c in codes], orientation="h", marker_color=NEUTRAL,
         text=[_inr(totals[c]) for c in codes], textposition="outside", cliponaxis=False,
         customdata=[counts[c] for c in codes],
         hovertemplate="%{y}<br>%{x:,.0f} ₹ at risk across %{customdata} payments<extra></extra>",
@@ -147,11 +187,13 @@ def decision_matrix(events: List[Dict], action_key: str = "ai_engine_action") ->
     # Empty cells are left blank (None), so "no payments" never looks like a small count.
     z = [[v if v else None for v in row] for row in z]
     fig = go.Figure(go.Heatmap(
-        z=z, x=actions, y=codes, colorscale=BLUE_RAMP, zmin=0, showscale=False, hoverongaps=False,
+        z=z, x=[action_label(a) for a in actions], y=[fail_label(c) for c in codes],
+        colorscale=BLUE_RAMP, zmin=0, showscale=False, hoverongaps=False,
         text=text, texttemplate="%{text}", xgap=2, ygap=2,
         hovertemplate="%{y} → %{x}<br>%{z} payments<extra></extra>",
+        textfont=dict(size=13),
     ))
-    fig.update_xaxes(showgrid=False, tickangle=-25, side="bottom")
+    fig.update_xaxes(showgrid=False, tickangle=0, side="top")
     fig.update_yaxes(showgrid=False, autorange="reversed")
     return _layout(fig, height=360)
 
@@ -164,7 +206,7 @@ def action_probabilities(probs: Dict[str, float], chosen: str) -> go.Figure:
     """Chance each possible action would recover THIS payment; the chosen one is highlighted."""
     items = sorted(probs.items(), key=lambda kv: kv[1])
     fig = go.Figure(go.Bar(
-        y=[k for k, _ in items], x=[v * 100 for _, v in items], orientation="h",
+        y=[action_label(k) for k, _ in items], x=[v * 100 for _, v in items], orientation="h",
         marker_color=[HIGHLIGHT if k == chosen else NEUTRAL for k, _ in items],
         text=[f"{v * 100:.0f}%" + ("  ← chosen" if k == chosen else "") for k, v in items],
         textposition="outside", cliponaxis=False,
@@ -185,16 +227,16 @@ def outcomes_by_code(df) -> go.Figure:
     )
     g["lost"] = g["total"] - g["recovered"]
     g = g.sort_values("total")
+    g.index = [fail_label(c) for c in g.index]
     fig = go.Figure()
     fig.add_trace(go.Bar(
-        y=g.index, x=g["recovered"], orientation="h", name="✅ Recovered", marker_color=GOOD,
+        y=g.index, x=g["recovered"], orientation="h", name="Recovered", marker_color=GOOD,
         hovertemplate="%{y}<br>Recovered: ₹%{x:,.0f}<extra></extra>",
     ))
     fig.add_trace(go.Bar(
-        y=g.index, x=g["lost"], orientation="h", name="❌ Not recovered", marker_color=CRITICAL,
+        y=g.index, x=g["lost"], orientation="h", name="Not recovered", marker_color=CRITICAL,
         hovertemplate="%{y}<br>Not recovered: ₹%{x:,.0f}<extra></extra>",
     ))
-    fig.update_traces(marker_line_width=2, marker_line_color="rgba(255,255,255,0.9)")
     fig.update_layout(barmode="stack", bargap=0.3)
     fig.update_xaxes(title="Amount (₹)", tickprefix="₹", tickformat=",.0f")
     return _layout(fig, height=360)
@@ -215,10 +257,9 @@ def count_bars(labels: List[str], counts: List[int], x_title: str) -> go.Figure:
 def bank_latency(registry: Dict[str, Dict]) -> go.Figure:
     """Average latency per bank, coloured by health status (status is also written in the label)."""
     status_color = {"HEALTHY": GOOD, "DEGRADED": "#fbb315", "DOWN": CRITICAL}
-    status_icon = {"HEALTHY": "✅", "DEGRADED": "⚠️", "DOWN": "⛔"}
     banks = sorted(registry, key=lambda b: registry[b]["avg_latency_ms"])
     fig = go.Figure(go.Bar(
-        y=[f"{b}  {status_icon.get(registry[b]['status'], '')} {registry[b]['status']}" for b in banks],
+        y=[f"{b} · {registry[b]['status'].capitalize()}" for b in banks],
         x=[registry[b]["avg_latency_ms"] for b in banks], orientation="h",
         marker_color=[status_color.get(registry[b]["status"], NEUTRAL) for b in banks],
         text=[f"{registry[b]['avg_latency_ms']} ms" for b in banks], textposition="outside", cliponaxis=False,
