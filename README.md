@@ -1,31 +1,32 @@
-# 🛡️ AI Revenue Recovery Engine
+# AI Revenue Recovery Engine
 
-**When an online payment fails, this engine decides the smartest *safe* way to win it back.**
-An AI suggests what to do; fixed safety rules check that suggestion before anything happens.
+When an online payment fails, this engine decides how to try to recover it: retry, message the
+customer, or leave it. An AI suggests the action, and fixed safety rules check the suggestion before
+anything happens.
 
-🚀 **Live demo:** [open the web console on Streamlit Cloud](https://ai-revenue-recovery-exme64hrcucrqtgxdxhnv4.streamlit.app/)
-
----
-
-## 📑 Contents
-
-1. [Project info](#1--project-info)
-2. [The problem](#2--the-problem)
-3. [What this project does](#3--what-this-project-does)
-4. [How it works, step by step](#4--how-it-works-step-by-step)
-5. [Key characteristics](#5--key-characteristics)
-6. [What the important pieces mean](#6--what-the-important-pieces-mean)
-7. [Project structure](#7--project-structure)
-8. [Getting started](#8--getting-started)
-9. [Using the web console](#9--using-the-web-console)
-10. [Results](#10--results)
-11. [Hard questions, answered](#11--hard-questions-answered)
-12. [Limitations and what's simulated](#12--limitations-and-whats-simulated)
-13. [Known gaps and next steps](#13--known-gaps-and-next-steps)
+**Live demo:** [web console on Streamlit Cloud](https://ai-revenue-recovery-exme64hrcucrqtgxdxhnv4.streamlit.app/)
 
 ---
 
-## 1. 📌 Project info
+## Contents
+
+1. [Project info](#1-project-info)
+2. [The problem](#2-the-problem)
+3. [What this project does](#3-what-this-project-does)
+4. [How it works, step by step](#4-how-it-works-step-by-step)
+5. [Key characteristics](#5-key-characteristics)
+6. [What the important pieces mean](#6-what-the-important-pieces-mean)
+7. [Project structure](#7-project-structure)
+8. [Getting started](#8-getting-started)
+9. [Using the web console](#9-using-the-web-console)
+10. [Results](#10-results)
+11. [Common questions](#11-common-questions)
+12. [Limitations and what's simulated](#12-limitations-and-whats-simulated)
+13. [Known gaps and next steps](#13-known-gaps-and-next-steps)
+
+---
+
+## 1. Project info
 
 | | |
 |---|---|
@@ -38,7 +39,7 @@ An AI suggests what to do; fixed safety rules check that suggestion before anyth
 
 ---
 
-## 2. ❓ The problem
+## 2. The problem
 
 ### Problem statement
 
@@ -55,18 +56,18 @@ Blind retries treat every failure the same, but failures are very different:
 
 | The payment failed because… | Retrying the card… | What would actually help |
 |---|---|---|
-| 🏦 The bank was down | Fails again while the bank is still down | Wait until the bank is back, then retry |
-| 💳 The card expired | **Can never work** | Ask the customer to update their card |
-| 💸 Not enough balance | Usually fails again | Remind the customer to add money or pay another way |
-| 🔐 The OTP step was abandoned | Can't work, because the customer isn't there | Send the customer a link to try again |
-| 📶 The network dropped | Often works | Retry, ideally after a short wait |
+| The bank was down | Fails again while the bank is still down | Wait until the bank is back, then retry |
+| The card expired | **Can never work** | Ask the customer to update their card |
+| Not enough balance | Usually fails again | Remind the customer to add money or pay another way |
+| The OTP step was abandoned | Can't work, because the customer isn't there | Send the customer a link to try again |
+| The network dropped | Often works | Retry, ideally after a short wait |
 
 Repeated failed retries also cost money in fees and can get a merchant flagged by banks.
 And any automated system that touches money has one golden rule: **never charge someone twice**.
 
 ---
 
-## 3. 💡 What this project does
+## 3. What this project does
 
 For every failed payment, the engine:
 
@@ -81,7 +82,7 @@ hard-coded checks first.
 
 ---
 
-## 4. 🔄 How it works, step by step
+## 4. How it works, step by step
 
 ```mermaid
 flowchart LR
@@ -119,12 +120,12 @@ The **policy engine** (`src/policy.py`) is plain Python with no AI. It checks th
 
 | # | Check | If it fails |
 |---|---|---|
-| 1 | **No double processing.** Has this payment attempt been handled already? | ⛔ Blocked |
-| 2 | **Retry limit.** Fewer than 3 earlier attempts? | ⛔ Blocked |
-| 3 | **Cost check.** Does the action cost less than the payment is worth? | ⛔ Blocked |
-| 4 | **Confidence.** Is the AI at least 85% sure? | 🔁 Swapped for a safe default (retry in 24h, or do nothing) |
-| 5 | **Bank down.** Is it suggesting an instant retry while the bank is down? | 🔁 Swapped for a retry in 6h |
-| 6 | **Expired card.** Is it suggesting a retry on an expired card? | 🔁 Swapped for a card-update link |
+| 1 | **No double processing.** Has this payment attempt been handled already? | Blocked |
+| 2 | **Retry limit.** Fewer than 3 earlier attempts? | Blocked |
+| 3 | **Cost check.** Does the action cost less than the payment is worth? | Blocked |
+| 4 | **Confidence.** Is the AI at least 85% sure? | Swapped for a safe default (retry in 24h, or do nothing) |
+| 5 | **Bank down.** Is it suggesting an instant retry while the bank is down? | Swapped for a retry in 6h |
+| 6 | **Expired card.** Is it suggesting a retry on an expired card? | Swapped for a card-update link |
 
 ### Step 5: Carry out the action
 The approved action is sent: a retry is scheduled, or a WhatsApp message goes out. In this project these
@@ -146,21 +147,21 @@ lock is marked `EXPIRED` after 15 minutes, so that payment isn't blocked forever
 
 ---
 
-## 5. ⭐ Key characteristics
+## 5. Key characteristics
 
-- **🧠 AI suggests, code decides.** The AI never acts on money directly. Six fixed rules can block or change its suggestion.
-- **🔒 At most once, never stuck.** A database lock stops the same payment attempt from running twice. This covers a repeated event, the same payment arriving under a new event ID, a payment that is already recovered, and one that is still in progress. A genuine next attempt is still allowed, and a lock abandoned by a crash expires after 15 minutes.
-- **📏 Works without AI.** With no API key, a rule-based fallback makes the decisions, so the project always runs.
-- **🧾 Fully explainable.** Every decision records why it was made and which checks it passed. The console explains each step in plain language.
-- **⚖️ Honest evaluation.** The engine is compared against two simple strategies using the **same** outcome model and the **same** random luck, over many runs, with uncertainty ranges, on a 500-payment generated dataset as well as the 26 curated ones.
-- **📉 Break-even analysis.** It shows how wrong the assumed success rates can be before the engine stops winning, so the conclusion doesn't rest on exact guesses.
-- **📜 Grounded in card-network rules.** Which actions can work at all follows Visa's published decline categories and Mastercard's merchant advice codes. For example, retrying an expired card or a wrong CVV always scores 0%.
-- **🤖 Gemini vs rules, measured.** `compare_llm.py` runs both on the same payments and reports validity, agreement, guardrail overrides, latency and recovery.
-- **🧪 Tested.** 32 unit tests cover the guardrails, the locks (including expiry), the outcome model, the evaluation and the Gemini comparison.
+- **AI suggests, code decides.** The AI never acts on money directly. Six fixed rules can block or change its suggestion.
+- **At most once, never stuck.** A database lock stops the same payment attempt from running twice. This covers a repeated event, the same payment arriving under a new event ID, a payment that is already recovered, and one that is still in progress. A genuine next attempt is still allowed, and a lock abandoned by a crash expires after 15 minutes.
+- **Works without AI.** With no API key, a rule-based fallback makes the decisions, so the project always runs.
+- **Explainable.** Every decision records why it was made and which checks it passed. The console explains each step in plain language.
+- **Compared against baselines.** The engine is compared against two simple strategies using the **same** outcome model and the **same** random luck, over many runs, with uncertainty ranges, on a 500-payment generated dataset as well as the 26 curated ones.
+- **Break-even analysis.** It shows how wrong the assumed success rates can be before the engine stops winning, so the conclusion doesn't rest on exact guesses.
+- **Grounded in card-network rules.** Which actions can work at all follows Visa's published decline categories and Mastercard's merchant advice codes. For example, retrying an expired card or a wrong CVV always scores 0%.
+- **Gemini vs rules.** `compare_llm.py` runs both on the same payments and reports validity, agreement, guardrail overrides, latency and recovery.
+- **Tested.** 32 unit tests cover the guardrails, the locks (including expiry), the outcome model, the evaluation and the Gemini comparison.
 
 ---
 
-## 6. 🧩 What the important pieces mean
+## 6. What the important pieces mean
 
 ### Failure codes (why the payment failed)
 | Code | Meaning |
@@ -196,7 +197,7 @@ lock is marked `EXPIRED` after 15 minutes, so that payment isn't blocked forever
 
 ---
 
-## 7. 📁 Project structure
+## 7. Project structure
 
 ```text
 ai-revenue-recovery/
@@ -243,7 +244,7 @@ and chart styling in `src/charts.py`.
 
 ---
 
-## 8. 🚀 Getting started
+## 8. Getting started
 
 ### 1. Install
 ```bash
@@ -254,7 +255,7 @@ pip install -r requirements.txt
 ```bash
 python -m streamlit run app.py
 ```
-Then open the address it prints (usually http://localhost:8501). Start with the **📖 How it works** tab.
+Then open the address it prints (usually http://localhost:8501). Start with the **How it works** tab.
 
 ### 3. Run the evaluation in the terminal
 ```bash
@@ -293,24 +294,24 @@ python scripts/generate_dataset.py          # seed 42 → identical file every t
 
 ---
 
-## 9. 🖥️ Using the web console
+## 9. Using the web console
 
 The console works in light and dark mode. Every chart has a one-line "how to read this" note,
 and codes are shown as plain names ("Expired card", "WhatsApp nudge").
 
 | Tab | What you can do |
 |---|---|
-| 📖 **How it works** | Read the pipeline in plain language, with a flow diagram, every action and failure type, what's real vs simulated, and the assumption table |
-| 📈 **Evaluation** | Switch between the 500-payment and 26-payment datasets and see whether the engine beats simple strategies: result ranges, run-by-run wins and losses, results by failure type, where the money is, a break-even chart, the Gemini comparison (once you've run it) and the safety checks |
-| ⚡ **Try a payment** | Pick a ready-made scenario (bank outage, expired card, retry limit, ₹1 cost check, low confidence…) and follow it step by step through all six checks. Replay buttons show the duplicate protection working |
-| 🚀 **Batch run** | Send all 26 test payments through the real pipeline and save the results |
-| 📊 **Live results** | See everything processed so far, and every time the guardrails overruled the AI |
-| 🏦 **Bank health** | See the (mock) status and latency of each bank and how it affects decisions |
-| 🗄️ **Audit trail** | Inspect the locks and the full log of decisions with their reasons |
+| **How it works** | Read the pipeline in plain language, with a flow diagram, every action and failure type, what's real vs simulated, and the assumption table |
+| **Evaluation** | Switch between the 500-payment and 26-payment datasets and see whether the engine beats simple strategies: result ranges, run-by-run wins and losses, results by failure type, where the money is, a break-even chart, the Gemini comparison (once you've run it) and the safety checks |
+| **Try a payment** | Pick a ready-made scenario (bank outage, expired card, retry limit, ₹1 cost check, low confidence…) and follow it step by step through all six checks. Replay buttons show the duplicate protection working |
+| **Batch run** | Send all 26 test payments through the real pipeline and save the results |
+| **Live results** | See everything processed so far, and every time the guardrails overruled the AI |
+| **Bank health** | See the (mock) status and latency of each bank and how it affects decisions |
+| **Audit trail** | Inspect the locks and the full log of decisions with their reasons |
 
 ---
 
-## 10. 📊 Results
+## 10. Results
 
 Rule-based engine, 1000 simulated runs, assumptions taken as given:
 
@@ -337,7 +338,7 @@ the same payment under a new event ID is blocked.
 
 ---
 
-## 11. 🎯 Hard questions, answered
+## 11. Common questions
 
 **"Where's the AI?"** Gemini proposes the action when a key is set; rules take over when it isn't, or when
 Gemini fails, and the reason is recorded every time. `compare_llm.py` measures Gemini against the rules on the
@@ -356,18 +357,18 @@ never expire. Tests cover each case.
 
 ---
 
-## 12. ⚠️ Limitations and what's simulated
+## 12. Limitations and what's simulated
 
 Please read this before quoting any number above.
 
 | Part | Real or simulated? |
 |---|---|
-| Safety checks, locks, audit log | ✅ Real code that really runs |
-| AI diagnosis | ✅ Real Gemini call **if** a key is set; otherwise rules |
-| Bank health | 🟡 Fixed mock values (SBI is always down) |
-| Retries and WhatsApp messages | 🟡 Mocked: nothing is charged or sent |
-| Whether a recovery succeeds | 🟡 Drawn from an **assumption table** (`src/outcome_model.py`), not real data |
-| Test payments | 🟡 26 hand-written + 500 generated from stated assumptions (`data/DATASET.md`) |
+| Safety checks, locks, audit log | Real code that runs |
+| AI diagnosis | Real Gemini call if a key is set; otherwise rules |
+| Bank health | Simulated: fixed mock values (SBI is always down) |
+| Retries and WhatsApp messages | Simulated: nothing is charged or sent |
+| Whether a recovery succeeds | Simulated: drawn from an assumption table (`src/outcome_model.py`), not real data |
+| Test payments | Synthetic: 26 hand-written + 500 generated from stated assumptions (`data/DATASET.md`) |
 
 - **The success chances are guesses.** All results mean "*if* these assumptions hold". The break-even analysis and `--perturb` show how sensitive the conclusion is.
 - **The failure mix is assumed too.** A mix with more outages and timeouts would shrink the engine's lead.
@@ -375,7 +376,7 @@ Please read this before quoting any number above.
 
 ---
 
-## 13. 🧭 Known gaps and next steps
+## 13. Known gaps and next steps
 
 - **Run and publish the Gemini comparison.** The harness is built and tested; it needs a real run with an API key.
 - **Crash after the action but before the record.** A lock expires after 15 minutes, so in a real system the retry scheduler and message sender must also be idempotent (the mock retry already uses a deterministic job ID).
